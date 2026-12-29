@@ -991,30 +991,33 @@ typedef struct {
     if (!_socket.active) return YES;
     // The queue must have zero data bytes and no app-page links before the
     // kernel closes the socket or the app releases its locked 16 KiB page.
-    // This final send restores the six saved queue words, then the kernel's
-    // 48-byte count update returns the receive count to zero.
+    // The old final-send approach appended another mbuf and relied on the
+    // kernel's +48 byte-count update to zero sb_cc, but it left the fake
+    // mbuf in the queue with sb_mbcnt==0.  sbflush then hits sb_empty_assert
+    // (cc==0, mb!=NULL, mbcnt==0) and panics.  Restore the six saved queue
+    // words directly so sbflush sees an empty queue.
     if (!_socket.queueRestored) {
-        KRWSocketMessageHeader *message =
-            (KRWSocketMessageHeader *)((uint8_t *)_socket.page + 0x100);
-        uint64_t finalQueue[6];
-        memcpy(finalQueue, _socket.savedQueue, sizeof(finalQueue));
-        finalQueue[0] = (_socket.savedQueue[0] &
-            UINT64_C(0xffffffff00000000)) |
-            (uint32_t)(0U - (uint32_t)sizeof(finalQueue));
-        message->data = _socket.kernelSocket + 0x70;
-        message->extentData = _socket.kernelSocket + 0x70;
-        message->extentSize = sizeof(finalQueue);
-        message->length = 0;
-        __sync_synchronize();
-        if (send(_socket.fds[0], finalQueue, sizeof(finalQueue),
-                 MSG_DONTWAIT) != sizeof(finalQueue)) {
-            return [self fail:@"stable socket queue restore send failed; carrier retained"
-                             code:93 error:error];
+        NSMutableArray<NSString *> *restoreErrors = [NSMutableArray array];
+        BOOL repaired = YES;
+        for (unsigned index = 0; index < 6; ++index) {
+            NSError *repairError = nil;
+            BOOL wrote = _socket.savedQueue[index] == 0 ?
+                [self zero64AtAddress:_socket.kernelSocket + 0x70 + index * 8
+                                error:&repairError] :
+                [self write64ExactAtAddress:_socket.kernelSocket + 0x70 + index * 8
+                                      value:_socket.savedQueue[index]
+                                      error:&repairError];
+            if (!wrote) {
+                repaired = NO;
+                [restoreErrors addObject:[NSString stringWithFormat:
+                    @"field %u failed: %@", index,
+                    repairError.localizedDescription ?: @"unknown"]];
+            }
         }
-        uint8_t unused = 0;
-        if (recv(_socket.fds[1], &unused, 1, MSG_DONTWAIT) != -1 ||
-            (errno != EAGAIN && errno != EWOULDBLOCK)) {
-            return [self fail:@"stable socket queue is not empty; carrier retained"
+        if (!repaired) {
+            return [self fail:[NSString stringWithFormat:
+                @"stable socket queue restore failed: %@",
+                [restoreErrors componentsJoinedByString:@", "]]
                              code:93 error:error];
         }
         _socket.queueRestored = YES;
