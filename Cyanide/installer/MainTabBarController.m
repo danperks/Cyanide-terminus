@@ -25,6 +25,7 @@ static NSString * const kSourcesLastRefreshKey = @"RepoTweaksLastRefreshTimestam
 @interface MainTabBarController ()
 @property (nonatomic, strong) QueuePopupBar *popupBar;
 @property (nonatomic, copy) NSArray<NSLayoutConstraint *> *popupBarConstraints;
+@property (nonatomic, strong) NSLayoutConstraint *popupBarBottomConstraint;
 @property (nonatomic, strong) NSTimer *sourcesRefreshTimer;
 @property (nonatomic, strong) UIView *refreshBanner;
 // Kept while the Repo sources switch hides it, so turning it back on restores
@@ -177,6 +178,8 @@ static NSString * const kSourcesLastRefreshKey = @"RepoTweaksLastRefreshTimestam
 {
     [super viewDidLayoutSubviews];
     [self installPopupBarConstraintsIfReady];
+    [self updatePopupBarBottomOffset];
+    [self.view bringSubviewToFront:self.popupBar];
 }
 
 - (void)dealloc
@@ -198,19 +201,43 @@ static NSString * const kSourcesLastRefreshKey = @"RepoTweaksLastRefreshTimestam
 {
     if (self.popupBarConstraints.count > 0) return;
 
-    NSLayoutYAxisAnchor *bottomAnchor = self.view.safeAreaLayoutGuide.bottomAnchor;
-    CGFloat bottomConstant = -kPopupGap;
-    if ([self view:self.popupBar sharesHierarchyWithView:self.tabBar]) {
-        bottomAnchor = self.tabBar.topAnchor;
-    }
+    self.popupBarBottomConstraint =
+        [self.popupBar.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-kPopupGap];
 
     self.popupBarConstraints = @[
-        [self.popupBar.leadingAnchor  constraintEqualToAnchor:self.view.leadingAnchor  constant:12.0],
-        [self.popupBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
-        [self.popupBar.bottomAnchor   constraintEqualToAnchor:bottomAnchor constant:bottomConstant],
+        [self.popupBar.leadingAnchor  constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor  constant:12.0],
+        [self.popupBar.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12.0],
+        self.popupBarBottomConstraint,
         [self.popupBar.heightAnchor   constraintEqualToConstant:kPopupHeight],
     ];
     [NSLayoutConstraint activateConstraints:self.popupBarConstraints];
+    [self updatePopupBarBottomOffset];
+}
+
+// Keep the popup bar visible across both classic bottom-tab layouts and
+// foldable/top/floating tab bar layouts (e.g. iPhone Duo on iOS 27), where
+// anchoring directly to tabBar.topAnchor can push the bar off the top edge.
+- (void)updatePopupBarBottomOffset
+{
+    if (!self.popupBarBottomConstraint || !self.isViewLoaded) return;
+
+    CGFloat viewHeight = CGRectGetHeight(self.view.bounds);
+    CGFloat bottomInset = self.view.safeAreaInsets.bottom;
+    CGFloat offset = bottomInset + kPopupGap;
+
+    if (self.tabBar && !self.tabBar.hidden && self.tabBar.alpha > 0.01 &&
+        [self view:self.popupBar sharesHierarchyWithView:self.tabBar]) {
+        CGRect tabFrame = [self.tabBar convertRect:self.tabBar.bounds toView:self.view];
+        if (CGRectGetHeight(tabFrame) > 0 && CGRectGetHeight(tabFrame) < viewHeight * 0.5 &&
+            CGRectGetMinY(tabFrame) > viewHeight * 0.5) {
+            offset = MAX(offset, (viewHeight - CGRectGetMinY(tabFrame)) + kPopupGap);
+        }
+    }
+
+    CGFloat targetConstant = -offset;
+    if (fabs(self.popupBarBottomConstraint.constant - targetConstant) > 0.5) {
+        self.popupBarBottomConstraint.constant = targetConstant;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -238,6 +265,8 @@ static NSString * const kSourcesLastRefreshKey = @"RepoTweaksLastRefreshTimestam
 
 - (void)queueDidChange:(NSNotification *)note
 {
+    [self updatePopupBarBottomOffset];
+    [self.view bringSubviewToFront:self.popupBar];
     [self refreshChildInsetsAnimated:YES];
     if ([note.name isEqualToString:kSettingsActionsDidCompleteNotification]) {
         [self updateSourcesBadge];
