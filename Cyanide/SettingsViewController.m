@@ -836,6 +836,12 @@ static volatile int g_gravitylite_start_worker_running = 0;
 static volatile int g_gravity_motion_stop_requested = 1;
 static volatile uint64_t g_gravity_motion_generation = 0;
 static CMMotionManager *g_gravity_motion_manager = nil;
+static NSTimer *g_gravity_drag_timer = nil;
+static volatile uint64_t g_gravity_last_shake_us = 0;
+static volatile uint64_t g_gravity_last_update_us = 0;
+static double g_gravity_last_angle = 0.0;
+static double g_gravity_last_magnitude = 0.0;
+static BOOL g_gravity_has_last_update = NO;
 static volatile int g_themer_live_running = 0;
 // Set when a start request lands while the loop is still stopping (a screen
 // wake right after a lock, before the previous loop has exited). The exiting
@@ -849,6 +855,8 @@ static volatile int g_livewp_live_running = 0;
 static volatile int g_livewp_live_stop_requested = 0;
 
 static void settings_mark_tweak_applied(NSString *key, BOOL applied);
+static uint64_t settings_now_us(void);
+static void settings_stop_gravity_motion(void);
 static BOOL settings_sbtools_has_changes(NSUserDefaults *d);
 static void settings_notify_package_queue_changed_async(void);
 
@@ -865,6 +873,49 @@ static BOOL settings_gravity_motion_can_remote_call(uint64_t generation,
            !settings_cleanup_in_progress();
 }
 
+// Forwards tilt to SpringBoard at most every 200 ms (5 Hz), and only when it
+// changed meaningfully since the last update that was sent.
+static void settings_send_gravity_update(uint64_t generation, CMMotionManager *manager,
+                                         double angle, double magnitude)
+{
+    uint64_t now = settings_now_us();
+    uint64_t last = g_gravity_last_update_us;
+    if (last != 0 && now - last < 200000ULL) {
+        printf("[GRAVITY] Update skipped (throttle): %llums since last update\n",
+               (unsigned long long)((now - last) / 1000ULL));
+        return;
+    }
+
+    double lastAngle = g_gravity_last_angle;
+    double lastMagnitude = g_gravity_last_magnitude;
+    // remainder() keeps the delta small across the +/-pi boundary.
+    if (g_gravity_has_last_update &&
+        fabs(remainder(angle - lastAngle, 2.0 * M_PI)) < 0.02 &&
+        fabs(magnitude - lastMagnitude) < 0.05) {
+        printf("[GRAVITY] Update skipped (no change): angle=%.3f magnitude=%.3f\n",
+               angle, magnitude);
+        return;
+    }
+
+    @synchronized (settings_rc_lock()) {
+        if (!settings_gravity_motion_can_remote_call(generation, manager)) return;
+        g_gravity_last_update_us = settings_now_us();
+        printf("[GRAVITY] Sending update: angle=%.3f magnitude=%.3f\n", angle, magnitude);
+        g_gravity_has_last_update = gravitylite_update_gravity_angle_in_session(angle, magnitude);
+        g_gravity_last_angle = angle;
+        g_gravity_last_magnitude = magnitude;
+    }
+}
+
+static void settings_invalidate_gravity_drag_timer(void)
+{
+    NSTimer *timer = g_gravity_drag_timer;
+    g_gravity_drag_timer = nil;
+    if (!timer) return;
+    // NSTimer must be invalidated on the thread that runs it.
+    dispatch_async(dispatch_get_main_queue(), ^{ [timer invalidate]; });
+}
+
 static void settings_start_gravity_motion(double magnitude, double explosionForce)
 {
     (void)explosionForce;
@@ -876,6 +927,9 @@ static void settings_start_gravity_motion(double magnitude, double explosionForc
     CMMotionManager *mm = [[CMMotionManager alloc] init];
     g_gravity_motion_manager = mm;
     uint64_t generation = __sync_add_and_fetch(&g_gravity_motion_generation, 1);
+    // Make sure the first sample of this session is always sent.
+    g_gravity_last_update_us = 0;
+    g_gravity_has_last_update = NO;
     __sync_lock_test_and_set(&g_gravity_motion_stop_requested, 0);
     NSOperationQueue *q = [[NSOperationQueue alloc] init];
     q.maxConcurrentOperationCount = 1;
@@ -884,6 +938,25 @@ static void settings_start_gravity_motion(double magnitude, double explosionForc
         mm.deviceMotionUpdateInterval = 0.05;
         [mm startDeviceMotionUpdatesToQueue:q withHandler:^(CMDeviceMotion *motion, NSError *err) {
             if (!motion || err || !settings_gravity_motion_can_remote_call(generation, mm)) return;
+
+            // Shake-to-restore: a sharp user-acceleration spike resets icons to their original layout.
+            CMAcceleration ua = motion.userAcceleration;
+            double shake = sqrt(ua.x * ua.x + ua.y * ua.y + ua.z * ua.z);
+            if (shake > 2.0) {
+                uint64_t now = settings_now_us();
+                uint64_t last = g_gravity_last_shake_us;
+                if (last == 0 || now > last + 1000000ULL) {
+                    g_gravity_last_shake_us = now;
+                    printf("[GRAVITY] Shake detected (%.2fg) — restoring icons.\n", shake);
+                    @synchronized (settings_rc_lock()) {
+                        if (!settings_gravity_motion_can_remote_call(generation, mm)) return;
+                        settings_stop_gravity_motion();
+                        gravitylite_stop_in_session();
+                    }
+                    return;
+                }
+            }
+
             // gravity.x/y are already isolated from user movement.
             double tilt = hypot(motion.gravity.x, motion.gravity.y);
             double angle = (tilt < 0.14) ? M_PI_2 : atan2(-motion.gravity.y, motion.gravity.x);
@@ -891,28 +964,71 @@ static void settings_start_gravity_motion(double magnitude, double explosionForc
                                                      ? 0.65
                                                      : (0.90 + fmin(tilt, 1.0) * 0.60));
 
-            @synchronized (settings_rc_lock()) {
-                if (!settings_gravity_motion_can_remote_call(generation, mm)) return;
-                gravitylite_update_gravity_angle_in_session(angle, effectiveMagnitude);
-            }
+            settings_send_gravity_update(generation, mm, angle, effectiveMagnitude);
         }];
     } else {
         mm.accelerometerUpdateInterval = 0.05;
         [mm startAccelerometerUpdatesToQueue:q withHandler:^(CMAccelerometerData *data, NSError *err) {
             if (!data || err || !settings_gravity_motion_can_remote_call(generation, mm)) return;
+
+            // Shake-to-restore on devices without device-motion fusion.
+            CMAcceleration a = data.acceleration;
+            double total = sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+            if (total > 2.0) {
+                uint64_t now = settings_now_us();
+                uint64_t last = g_gravity_last_shake_us;
+                if (last == 0 || now > last + 1000000ULL) {
+                    g_gravity_last_shake_us = now;
+                    printf("[GRAVITY] Shake detected (%.2fg) — restoring icons.\n", total);
+                    @synchronized (settings_rc_lock()) {
+                        if (!settings_gravity_motion_can_remote_call(generation, mm)) return;
+                        settings_stop_gravity_motion();
+                        gravitylite_stop_in_session();
+                    }
+                    return;
+                }
+            }
+
             double tilt = hypot(data.acceleration.x, data.acceleration.y);
             double angle = (tilt < 0.14) ? M_PI_2 : atan2(-data.acceleration.y, data.acceleration.x);
             double effectiveMagnitude = magnitude * ((tilt < 0.14)
                                                      ? 0.65
                                                      : (0.90 + fmin(tilt, 1.2) * 0.50));
-            @synchronized (settings_rc_lock()) {
-                if (!settings_gravity_motion_can_remote_call(generation, mm)) return;
-                gravitylite_update_gravity_angle_in_session(angle, effectiveMagnitude);
-            }
+            settings_send_gravity_update(generation, mm, angle, effectiveMagnitude);
         }];
     }
     printf("[GRAVITY] Accelerometer active — tilt-only icon physics (magnitude=%.1fx)\n",
            magnitude);
+
+    // Experimental drag poll: read the overlay's UIPanGestureRecognizer ~10 Hz
+    // and feed it to the drag physics. This usually runs on a GCD worker with
+    // no run loop, so the timer lives on the main run loop and the RemoteCall
+    // work runs on the motion queue.
+    settings_invalidate_gravity_drag_timer();
+    __weak CMMotionManager *weakMm = mm;
+    __block int pollInFlight = 0;
+    NSTimer *dragTimer = [NSTimer timerWithTimeInterval:0.1
+                                                repeats:YES
+                                                  block:^(NSTimer * _Nonnull timer) {
+        CMMotionManager *strongMm = weakMm;
+        if (!settings_gravity_motion_can_remote_call(generation, strongMm)) return;
+        if (!__sync_bool_compare_and_swap(&pollInFlight, 0, 1)) return;
+        [q addOperationWithBlock:^{
+            @synchronized (settings_rc_lock()) {
+                if (settings_gravity_motion_can_remote_call(generation, strongMm)) {
+                    double tx = 0, ty = 0;
+                    double lx = 0, ly = 0;
+                    int state = 0;
+                    if (gravitylite_poll_drag(&tx, &ty, &lx, &ly, &state)) {
+                        gravitylite_apply_drag_in_session(lx, ly, state);
+                    }
+                }
+            }
+            __sync_lock_release(&pollInFlight);
+        }];
+    }];
+    g_gravity_drag_timer = dragTimer;
+    [[NSRunLoop mainRunLoop] addTimer:dragTimer forMode:NSRunLoopCommonModes];
 }
 
 static void settings_stop_gravity_motion(void)
@@ -924,6 +1040,7 @@ static void settings_stop_gravity_motion(void)
     g_gravity_motion_manager = nil;
     [mm stopDeviceMotionUpdates];
     [mm stopAccelerometerUpdates];
+    settings_invalidate_gravity_drag_timer();
     printf("[GRAVITY] Accelerometer stopped.\n");
 }
 
