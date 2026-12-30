@@ -48,6 +48,7 @@ typedef NS_ENUM(NSInteger, SettingsSection) {
     SectionAirDrop,
     SectionLiquidGlass,
     SectionCarrierAlias,
+    SectionLayoutEditor,
     SectionCount,
 };
 
@@ -128,6 +129,21 @@ extern NSString * const kSettingsLayoutDockExtraLeft;
 extern NSString * const kSettingsLayoutDockExtraRight;
 extern NSString * const kSettingsLayoutHomeScalePct;
 extern NSString * const kSettingsLayoutDockScalePct;
+// Layout Editor: switches SBCustomizer and Layout Extras together.
+extern NSString * const kSettingsLayoutEditorEnabled;
+// Its text banner and background box. Defined in tweaks/layout_editor.m.
+extern NSString * const kSettingsLayoutEditorBannerEnabled;
+extern NSString * const kSettingsLayoutEditorBannerText;
+extern NSString * const kSettingsLayoutEditorBannerFontSize;
+extern NSString * const kSettingsLayoutEditorBannerTopOffset;
+extern NSString * const kSettingsLayoutEditorBoxEnabled;
+extern NSString * const kSettingsLayoutEditorBoxOpacity;
+extern NSString * const kSettingsLayoutEditorBoxCornerRadius;
+extern NSString * const kSettingsLayoutEditorBoxPadding;
+extern NSString * const kSettingsLayoutEditorBoxStyle;   // 0 fixed, 1 frosted glass, 2 liquid glass
+// Its notification badge scale. Also defined in tweaks/layout_editor.m.
+extern NSString * const kSettingsLayoutEditorBadgeScalePct;             // 25-250, default 100
+extern NSString * const kSettingsLayoutEditorBadgeSyncsWithAppScale;    // default YES: follow the Home icon scale
 
 extern NSString * const kSettingsStatBarEnabled;
 extern NSString * const kSettingsStatBarCelsius;

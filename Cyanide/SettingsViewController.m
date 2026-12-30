@@ -48,6 +48,8 @@
 #import "tweaks/darksword_ota.h"
 #import "tweaks/supervision.h"
 #import "tweaks/darksword_layout.h"
+#import "tweaks/layout_editor.h"
+#import "LayoutEditorViewController.h"
 #import "tweaks/nano_registry.h"
 #import "tweaks/killallapps.h"
 #import "tweaks/themer.h"
@@ -99,6 +101,7 @@ extern kern_return_t mach_vm_deallocate(task_t task, mach_vm_address_t addr, mac
 #import "kexploit/machine_info.h"
 #import "tweaks/remote_objc.h"
 #import "installer/CYIconBadge.h"
+#import "installer/CYTheme.h"
 #import "installer/InstallProgressViewController.h"
 #import "installer/Package.h"
 #import "installer/PackageCatalog.h"
@@ -516,6 +519,7 @@ NSString * const kSettingsLayoutDockExtraRight  = @"LayoutDockExtraRight";
 static NSString * const kSettingsLayoutDockExtraHorizontalLegacy = @"LayoutDockExtraHorizontal";
 NSString * const kSettingsLayoutHomeScalePct    = @"LayoutHomeScalePct";
 NSString * const kSettingsLayoutDockScalePct    = @"LayoutDockScalePct";
+NSString * const kSettingsLayoutEditorEnabled   = @"LayoutEditorEnabled";
 
 static double settings_number_row_normalized_value(NSDictionary *row, double value)
 {
@@ -4252,6 +4256,7 @@ void settings_destroy_springboard_remote_call(void)
 static bool settings_apply_sbc_from_defaults_locked(NSUserDefaults *d)
 {
     if (![d boolForKey:kSettingsSBCEnabled]) return false;
+    if (![d boolForKey:kSettingsLayoutEditorEnabled]) layout_editor_remove_decorations_in_session();
 
     BOOL landscape = settings_home_screen_rotates() && [d boolForKey:kSettingsSBCLandscapeEnabled];
     return sbcustomizer_apply_in_session((int)[d integerForKey:kSettingsSBCDockIcons],
@@ -5281,6 +5286,7 @@ static long long settings_read_lock_screen_duration(void)
 static bool settings_apply_layout_extras_from_defaults_locked(NSUserDefaults *d)
 {
     if (![d boolForKey:kSettingsLayoutExtrasEnabled]) return false;
+    if (![d boolForKey:kSettingsLayoutEditorEnabled]) layout_editor_remove_decorations_in_session();
     double exL  = (double)[d integerForKey:kSettingsLayoutHomeExtraLeft];
     double exR  = (double)[d integerForKey:kSettingsLayoutHomeExtraRight];
     double exT  = (double)[d integerForKey:kSettingsLayoutHomeExtraTop];
@@ -5298,7 +5304,8 @@ static bool settings_restore_layout_extras_locked(void)
 {
     // Restore only SpringBoard's live state. The saved Layout Extras values
     // remain available if the user enables the feature again.
-    return darksword_layout_restore_in_session();
+    bool editorOK = layout_editor_restore_in_session();
+    return darksword_layout_restore_in_session() && editorOK;
 }
 
 static GravityLiteConfig settings_gravitylite_config_from_defaults(NSUserDefaults *d)
@@ -10477,6 +10484,9 @@ void settings_register_defaults(void)
         kSettingsLayoutDockExtraRight: @0,
         kSettingsLayoutHomeScalePct:        @100,
         kSettingsLayoutDockScalePct:        @100,
+        kSettingsLayoutEditorEnabled:       @NO,
+        kSettingsLayoutEditorBadgeScalePct: @100,
+        kSettingsLayoutEditorBadgeSyncsWithAppScale: @YES,
 
         kSettingsStatBarEnabled: @NO,
         kSettingsStatBarCelsius: @NO,
@@ -10665,6 +10675,88 @@ void settings_register_defaults(void)
     log_set_rc_filter(![defaults boolForKey:kSettingsVerboseLoggingEnabled]);
 }
 
+// MARK: Layout Editor
+
+NSObject *settings_layout_editor_rc_lock(void) { return settings_rc_lock(); }
+bool settings_layout_editor_session_ready(void) { return g_springboard_rc_ready != 0; }
+
+static NSArray<NSString *> *settings_layout_editor_keys(void)
+{
+    return @[ kSettingsSBCEnabled, kSettingsLayoutExtrasEnabled ];
+}
+
+// The editor rides on SBCustomizer and Layout Extras, so the queue, labels and
+// restore steps treat it like those. Turning either off elsewhere (Installer,
+// clearing the queue, Reset All Packages) turns the editor off too.
+static BOOL settings_layout_editor_active(NSUserDefaults *d)
+{
+    if (![d boolForKey:kSettingsLayoutEditorEnabled]) return NO;
+    for (NSString *key in settings_layout_editor_keys()) {
+        if (![d boolForKey:key] || ios27_unavailable_key(key)) {
+            [d setBool:NO forKey:kSettingsLayoutEditorEnabled];
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static Package *settings_layout_editor_package(NSString *key)
+{
+    for (Package *p in [PackageCatalog allPackagesIncludingExperimental]) {
+        if (p.kind == PackageInstallKindToggle && [p.enabledKey isEqualToString:key]) return p;
+    }
+    return nil;
+}
+
+// Main thread. On: both tweaks wait in the queue. Off: applied ones are queued
+// for removal, so the next run restores the stock spacing.
+static void settings_layout_editor_set_enabled(BOOL on)
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    PackageQueue *queue = [PackageQueue sharedQueue];
+    [d setBool:on forKey:kSettingsLayoutEditorEnabled];
+    for (NSString *key in settings_layout_editor_keys()) {
+        Package *p = settings_layout_editor_package(key);
+        if (on) {
+            if (p && [queue intentForPackage:p] == PackageQueueIntentUninstall) [queue removePackage:p];
+            [d setBool:YES forKey:key];
+            settings_mark_tweak_applied(key, NO);
+        } else if (p && [d boolForKey:key] && settings_tweak_is_applied(key)) {
+            [queue queueIntent:PackageQueueIntentUninstall forPackage:p];
+        } else {
+            [d setBool:NO forKey:key];
+            if (p && [queue intentForPackage:p] == PackageQueueIntentInstall) [queue removePackage:p];
+        }
+    }
+    settings_notify_package_queue_changed_async();
+}
+
+// Whether a run can start now without a fresh exploit: an open SpringBoard
+// session, or saved kernel access with "Apply Installer changes right away".
+static BOOL settings_layout_editor_can_apply_now(void)
+{
+    if (!settings_device_supported() || settings_action_in_flight() ||
+        [PackageQueue sharedQueue].isCommitting || settings_springboard_session_blocked()) return NO;
+    if (!g_springboard_rc_ready && ![NSUserDefaults.standardUserDefaults boolForKey:kSettingsInstallRightAway]) return NO;
+    if (!TerminusDuoGeneralSessionActive() && terminus_backend_needs_reopen()) return NO;
+    return cyanide_vphone_debug_build() || settings_krw_available_without_exploit();
+}
+
+static bool settings_apply_layout_editor_locked(void)
+{
+    settings_apply_heartbeat_start(@"Applying the Home Screen layout");
+    darksword_layout_set_progress_handler(^(int pagesDone, int pagesTotal, int iconsDone, int iconsTotal) {
+        settings_apply_heartbeat_update(pagesDone == 0
+            ? [NSString stringWithFormat:@"Resizing %d icons on %d pages", iconsTotal, pagesTotal]
+            : [NSString stringWithFormat:@"Resizing icons: page %d of %d (%d of %d)",
+                                         pagesDone, pagesTotal, iconsDone, iconsTotal]);
+    });
+    bool ok = layout_editor_apply_saved_in_session();
+    darksword_layout_set_progress_handler(nil);
+    settings_apply_heartbeat_stop();
+    return ok;
+}
+
 // freshRequest: a new request (a user action or a queued follow-up), as opposed
 // to an auto-retry of the same run, which keeps its attempt count.
 static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *requestedKeys, BOOL freshRequest)
@@ -10812,6 +10904,17 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             // Layout Extras even if it was already marked applied so spacing
             // is recalculated from the final SBCustomizer state.
             if (runSBC && layoutExtrasEnabled) runLayoutExtras = YES;
+            // Layout Editor applies both halves together, also when the run
+            // is limited to one of them or to the editor's own key.
+            BOOL runLayoutEditor = NO;
+            if (settings_layout_editor_active(d)) {
+                NSSet<NSString *> *layoutScope = springBoardPendingOnly ? settings_run_only_keys() : nil;
+                if (runSBC || runLayoutExtras || [layoutScope containsObject:kSettingsLayoutEditorEnabled]) {
+                    runLayoutEditor = runSBC = runLayoutExtras = YES;
+                    if (layoutScope)   // so the label steps below run as well
+                        settings_set_run_only_keys([layoutScope setByAddingObjectsFromArray:settings_layout_editor_keys()]);
+                }
+            }
             BOOL runStageStrip = settings_stagestrip_install_allowed() && settings_enabled_tweak_should_run(d, kSettingsStageStripEnabled, springBoardPendingOnly);
             BOOL runFastLockXLite = settings_fastlockx_lite_install_allowed() && settings_enabled_tweak_should_run(d, kSettingsFastLockXLiteEnabled, springBoardPendingOnly);
             BOOL runGravityLite = settings_enabled_tweak_should_run(d, kSettingsGravityLiteEnabled, springBoardPendingOnly);
@@ -10896,6 +10999,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
 
             settings_log_run_context();
             NSMutableArray *enabledTweaks = [NSMutableArray array];
+            if (runLayoutEditor) [enabledTweaks addObject:@"layout-editor"];
             if (runSBC) [enabledTweaks addObject:@"layout"];
             if (runLayoutExtras) [enabledTweaks addObject:@"extras"];
             if (restoreLayoutExtras) [enabledTweaks addObject:@"extras-restore"];
@@ -11876,9 +11980,12 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                     // redistribution last. Several SpringBoard tweaks above
                     // invalidate or rebuild icon-list models, which would
                     // otherwise discard SBCustomizer's earlier mutations.
+                    bool layoutEditorOK = false;
                     if (runSBC) {
                         settings_progress(&step, total, "Finalizing Home Screen icon layout");
-                        bool ok = settings_apply_sbc_from_defaults_locked(d);
+                        bool ok = runLayoutEditor
+                            ? (layoutEditorOK = settings_apply_layout_editor_locked())
+                            : settings_apply_sbc_from_defaults_locked(d);
                         settings_mark_tweak_applied(kSettingsSBCEnabled,
                                                     ok && [d boolForKey:kSettingsSBCEnabled]);
                         log_user("%s Home screen layout %s; dock=%ld home=%ldx%ld.\n",
@@ -11911,7 +12018,8 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                                 : [NSString stringWithFormat:@"Resizing icons: page %d of %d (%d of %d)",
                                                              pagesDone, pagesTotal, iconsDone, iconsTotal]);
                         });
-                        bool ok = settings_apply_layout_extras_from_defaults_locked(d);
+                        bool ok = runLayoutEditor ? layoutEditorOK
+                                                  : settings_apply_layout_extras_from_defaults_locked(d);
                         darksword_layout_set_progress_handler(nil);
                         settings_apply_heartbeat_stop();
                         log_user("      Home Layout Extras took %.1fs (%llu remote calls).\n",
@@ -12029,6 +12137,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                         return;
                     }
                     // After the layout steps, which rebuild the pages' icons.
+                    if (layoutEditorOK) layout_editor_verify_decorations_in_session();
                     if ([d boolForKey:kSettingsDSDoubleTapToLock] &&
                         settings_tweak_is_applied(kSettingsDSDoubleTapToLock)) {
                         if (!darksword_tweak_double_tap_refit_in_session()) {
@@ -16953,6 +17062,9 @@ static NSUInteger settings_tab_index_for_title(UITabBarController *tab, NSString
     // The NanoRegistry plist lives behind a sandbox wall on-device. Keep the
     // detail panel passive; the explicit "Load Current" button performs the
     // privileged KRW/sandbox setup before reading it.
+    if (self.detailMode && self.underlyingSection == SectionLayoutEditor && self.isViewLoaded) {
+        [self.tableView reloadData];
+    }
     if (self.detailMode && self.underlyingSection == SectionNanoRegistry) {
         if (self.isViewLoaded) {
             [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
@@ -17396,6 +17508,52 @@ static NSUInteger settings_tab_index_for_title(UITabBarController *tab, NSString
         @{ @"kind": @"number", @"key": kSettingsLayoutDockScalePct,
            @"title": @"Dock icon scale",   @"min": @25, @"max": @250, @"step": @1, @"unit": @"%", @"default": @100 },
     ];
+}
+
+- (NSArray<NSDictionary *> *)layoutEditorRows
+{
+    (void)settings_layout_editor_active(NSUserDefaults.standardUserDefaults);
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSDictionary *entry in [SettingsViewController settingsSummaryForSection:SectionLayoutEditor])
+        [lines addObject:[NSString stringWithFormat:@"%@: %@", entry[@"title"], entry[@"value"]]];
+    return @[
+        @{ @"kind": @"toggle", @"key": kSettingsLayoutEditorEnabled, @"title": @"Enable Layout Editor",
+           @"subtitle": @"Switches SBCustomizer and Home Layout Extras on or off together." },
+        @{ @"kind": @"button", @"title": @"Edit Layout…", @"action": @"layout-editor-open" },
+        @{ @"kind": @"info", @"title": @"Saved layout", @"subtitle": [lines componentsJoinedByString:@"\n"] },
+    ];
+}
+
+- (void)presentLayoutEditor
+{
+    __weak typeof(self) weakSelf = self;
+    LayoutEditorViewController *editor = [[LayoutEditorViewController alloc] initWithApplyHandler:^NSString *(UIViewController *host) {
+        settings_layout_editor_set_enabled(YES);
+        [weakSelf.tableView reloadData];
+        if (!settings_layout_editor_can_apply_now()) {
+            log_user("[LAYOUT-EDITOR] Layout saved and queued for the next run.\n");
+            return @"Saved and queued. Apply the queue to update your Home Screen.";
+        }
+        // A run limited to the layout, so labels and the other follow-up steps
+        // happen as in any run.
+        __weak LayoutEditorViewController *weakHost = (LayoutEditorViewController *)host;
+        __block id observer = [NSNotificationCenter.defaultCenter
+            addObserverForName:kSettingsActionsDidCompleteNotification object:nil
+                         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            [NSNotificationCenter.defaultCenter removeObserver:observer];
+            observer = nil;
+            NSString *message = note.userInfo[kSettingsActionsDidCompleteMessageKey];
+            [weakHost showStatus:message.length ? message : @"Finished."];
+        }];
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:[[InstallProgressViewController alloc] init]];
+        nav.modalPresentationStyle = UIModalPresentationAutomatic;
+        [host presentViewController:nav animated:YES completion:^{
+            settings_run_pending_actions_for_keys([NSSet setWithObject:kSettingsLayoutEditorEnabled]);
+        }];
+        return @"Saved. Applying to your Home Screen now.";
+    }];
+    [self.navigationController pushViewController:editor animated:YES];
 }
 
 - (NSArray<NSDictionary *> *)statbarRows
@@ -17959,6 +18117,44 @@ static const NSInteger kPasscodePreviewRow = 1;
                                                                     (long)[d integerForKey:kSettingsLayoutDockExtraRight]]}];
         [out addObject:@{@"title": @"Home scale %",     @"value": [@([d integerForKey:kSettingsLayoutHomeScalePct]) stringValue]}];
         [out addObject:@{@"title": @"Dock scale %",     @"value": [@([d integerForKey:kSettingsLayoutDockScalePct]) stringValue]}];
+    } else if (section == SectionLayoutEditor) {
+        LayoutEditorConfig c = layout_editor_load();
+        const int *v = c.value;
+        if (c.banner)
+            [out addObject:@{@"title": @"Banner", @"value": [NSString stringWithFormat:@"%@ (%d pt)", layout_editor_banner_text(), v[LayoutEditorBannerFontSize]]}];
+        if (c.box)
+            [out addObject:@{@"title": @"Background box", @"value": [NSString stringWithFormat:@"%s, %d%% opacity, radius %d, padding %d",
+                layout_editor_box_style_title(c.boxStyle), v[LayoutEditorBoxOpacity], v[LayoutEditorBoxRadius], v[LayoutEditorBoxPadding]]}];
+        if (!c.badgeSync)
+            [out addObject:@{@"title": @"Badge scale", @"value": [NSString stringWithFormat:@"%d%%", v[LayoutEditorBadgeScale]]}];
+        else if (v[LayoutEditorHomeScale] != 100 || layout_editor_per_screen())
+            [out addObject:@{@"title": @"Badge scale", @"value": @"Follows app scale"}];
+        if (layout_editor_per_screen()) {
+            for (int p = 0; p < LayoutPostureCount; p++) {
+                LayoutEditorConfig s = layout_editor_load_screen((LayoutPosture)p);
+                const int *w = s.value;
+                [out addObject:@{@"title": p ? @"Unfolded" : @"Folded",
+                    @"value": [NSString stringWithFormat:@"%d × %d, icons %d%%, Dock %d%%, widgets %d%%, margins %d/%d/%d/%d",
+                        w[LayoutEditorCols], w[LayoutEditorRows], w[LayoutEditorHomeScale], w[LayoutEditorDockScale],
+                        w[LayoutEditorWidgetScale], w[LayoutEditorLeft], w[LayoutEditorRight],
+                        w[LayoutEditorTop], w[LayoutEditorBottom]]}];
+            }
+            [out addObject:@{@"title": @"Dock icons", @"value": [@(v[LayoutEditorDockIcons]) stringValue]}];
+            [out addObject:@{@"title": @"Hide icon labels", @"value": c.hideLabels ? @"On" : @"Off"}];
+            return out;
+        }
+        [out addObject:@{@"title": @"Home grid", @"value": [NSString stringWithFormat:@"%d × %d", v[LayoutEditorCols], v[LayoutEditorRows]]}];
+        if (!settings_home_screen_rotates())
+            [out addObject:@{@"title": @"Dock icons", @"value": [@(v[LayoutEditorDockIcons]) stringValue]}];
+        [out addObject:@{@"title": @"Hide icon labels", @"value": c.hideLabels ? @"On" : @"Off"}];
+        [out addObject:@{@"title": @"Home extra L/R/T/B", @"value": [NSString stringWithFormat:@"%d/%d/%d/%d",
+            v[LayoutEditorLeft], v[LayoutEditorRight], v[LayoutEditorTop], v[LayoutEditorBottom]]}];
+        [out addObject:@{@"title": @"Dock extra L/R", @"value": [NSString stringWithFormat:@"%d/%d",
+            v[LayoutEditorDockLeft], v[LayoutEditorDockRight]]}];
+        [out addObject:@{@"title": @"Home / Dock scale", @"value": [NSString stringWithFormat:@"%d%% / %d%%",
+            v[LayoutEditorHomeScale], v[LayoutEditorDockScale]]}];
+        if (v[LayoutEditorWidgetScale] != 100)
+            [out addObject:@{@"title": @"Widget scale", @"value": [NSString stringWithFormat:@"%d%%", v[LayoutEditorWidgetScale]]}];
     } else if (section == SectionStatBar) {
         [out addObject:@{@"title": @"Celsius",             @"value": [d boolForKey:kSettingsStatBarCelsius]    ? @"On" : @"Off"}];
         [out addObject:@{@"title": @"Show CPU %",          @"value": [d boolForKey:kSettingsStatBarShowCPU]    ? @"On" : @"Off"}];
@@ -18068,6 +18264,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         case SectionLiquidGlass: return self.liquidGlassRows;
         case SectionSwitcherAutoClose: return self.switcherAutoCloseRows;
         case SectionCarrierAlias: return self.carrierAliasRows;
+        case SectionLayoutEditor: return self.layoutEditorRows;
         case SectionLiveWP: return self.liveWPRows;
         case SectionQuickLoader: return self.quickLoaderRows;
         case SectionRepoTweaks: return self.repoTweaksRows;
@@ -18106,6 +18303,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         @{ @"title": @"Powercuff",          @"icon": @"bolt.slash.fill",                     @"color": [UIColor systemOrangeColor], @"section": @(SectionPowercuff) },
         @{ @"title": @"Drag Coefficient",   @"icon": @"dial.medium.fill",                    @"color": [UIColor systemIndigoColor], @"section": @(SectionDragCoefficient) },
         @{ @"title": @"Home Layout Extras", @"icon": @"square.dashed.inset.filled",          @"color": [UIColor systemPurpleColor], @"section": @(SectionLayoutExtras) },
+        @{ @"title": @"Layout Editor",      @"icon": @"slider.horizontal.below.rectangle",   @"color": CYColorAccent(),             @"section": @(SectionLayoutEditor) },
     ];
 }
 
@@ -18417,6 +18615,9 @@ static BOOL settings_is_mte_hidden_tool(NSDictionary *row)
             return @"Adds extra padding and icon scaling on top of the stock home/dock layout. New apps and pages use it too. Icons keep their proportions; padding moves them closer together, so with a lot of padding also lower the icon scale. Widgets keep their size. Hit Run to apply; values aren't persisted across respring.";
         }
         return @"Adds extra padding and per-icon scaling on top of the stock home/dock layout. Defaults are zero padding and 100% scale (no change). Toggle Enable on and hit Run to apply; values aren't persisted across respring.";
+    }
+    if (s == SectionLayoutEditor) {
+        return @"Edit the grid, Dock, margins, icon size, widgets, banner and background box with a live preview. The values are shared with SBCustomizer and Home Layout Extras, and both are applied through the queue. Changes last until the next respring, except widget grid sizes, which stay.";
     }
     if (s == SectionCarrierAlias) {
         return @"Shows your own names for your carriers. A name follows the carrier, not the SIM slot, so it stays right when eSIMs trade places. "
@@ -21821,6 +22022,10 @@ void cyanide_present_contact(UIViewController *host)
         log_user("[DST] %s turns off with the next apply.\n", settings_dark_tweak_title(key));
     }
     settings_note_package_configuration_changed(key);
+    if ([key isEqualToString:kSettingsLayoutEditorEnabled]) {
+        settings_layout_editor_set_enabled(sender.isOn);
+        return;
+    }
     if ([key isEqualToString:kSettingsKeepAlive]) {
         ds_keepalive_apply_enabled(sender.isOn);
         return;
@@ -23033,6 +23238,12 @@ void cyanide_present_contact(UIViewController *host)
             }
         }
         // The number row falls through to the generic number-entry handler.
+    }
+
+    if (indexPath.section == SectionLayoutEditor) {
+        NSDictionary *row = [self rowsForSection:indexPath.section][indexPath.row];
+        if ([row[@"action"] isEqualToString:@"layout-editor-open"]) [self presentLayoutEditor];
+        return;
     }
 
     if (indexPath.section == SectionCarrierAlias) {

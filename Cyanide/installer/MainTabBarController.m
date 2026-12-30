@@ -13,6 +13,7 @@
 #import "HomeViewController.h"
 #import "SourcesViewController.h"
 #import "CYIconBadge.h"
+#import "CYPackageBrowserViewController.h"
 #import "../SettingsViewController.h"
 #import "../tweaks/RepoTweaks.h"
 
@@ -156,6 +157,8 @@ static NSString * const kSourcesLastRefreshKey = @"RepoTweaksLastRefreshTimestam
         }
     }
 
+    // The storyboard list stays in the project; the adaptive grid replaces it.
+    if (pkgRoot) pkgRoot = [[CYPackageBrowserViewController alloc] init];
     if (pkgRoot) { pkgRoot.title = @"Packages"; pkgRoot.navigationItem.title = @"Packages"; }
 
     HomeViewController *home = [[HomeViewController alloc] init];

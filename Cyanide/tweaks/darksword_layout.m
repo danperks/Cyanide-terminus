@@ -1390,3 +1390,18 @@ bool darksword_layout_restore_in_session(void)
     return darksword_layout_apply_in_session(0.0, 0.0, 0.0, 0.0,
                                              0.0, 0.0, 1.0, 1.0);
 }
+
+bool darksword_layout_renew_icon_cache(unsigned long long manager)
+{
+    if (ds_layout_ios_major() < 26) return false;
+    uint64_t cfg = rc_root_layout_config(0, manager);
+    RC_SBIconImageInfo want = {0};
+    return r_responds(cfg, "iconImageInfo") && rc_read_icon_info(cfg, &want) &&
+           ds_layout26_renew_icon_cache(manager, &want);
+}
+
+void darksword_layout_preload_icons(unsigned long long manager)
+{
+    if (r_responds(manager, "_precacheDataForRootIcons"))
+        r_msg2_main(manager, "_precacheDataForRootIcons", 0, 0, 0, 0);
+}

@@ -55,4 +55,9 @@ bool darksword_layout_apply_in_session(double extraLeft,
 // values; the caller clears only the applied-state marker after success.
 bool darksword_layout_restore_in_session(void);
 
+// iOS 26+: renews one icon manager's image cache after its Home Screen icon
+// size changed. Call before rebuilding pages; preload afterwards if it returns true.
+bool darksword_layout_renew_icon_cache(unsigned long long manager);
+void darksword_layout_preload_icons(unsigned long long manager);
+
 #endif
